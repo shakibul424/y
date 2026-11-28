@@ -10,15 +10,15 @@ import java.net.URI
 import java.net.URLEncoder
 
 /**
- * MovieLinkBD – Cloudstream provider
+ * MovieLinkBD Cloudstream provider
  *
- * === QUICK CONFIG (সাইট ডোমেইন বদলালে শুধু এখানে ছোঁও) ===
- * 1) PRIMARY_MIRRORS  → বর্তমানে কাজ করা হোস্টগুলো (প্রথমে যেটা সবচেয়ে স্টেবল)
- * 2) LANDING_URL      → movielinkbd.com টাইপের গেটওয়ে; সেখান থেকে নতুন লিংক নেয়
- * 3) LANDING_CTA_SEL  → CTA লিংকের CSS selector
+ * Site flow (2026-11):
+ *   list/detail page  ->  iframe#mlbdHdFrame src="/p/TOKEN"
+ *   /p/TOKEN HTML     ->  window.__PD2 = { master, episodes[], audio, subs, mp4, ... }
+ *   HLS master        ->  https://mlbd-hls.fsldownload-worker.workers.dev/m/...
+ *   MP4 fallback      ->  https://fsl-cdn.fsldownload-worker.workers.dev/p/...
  *
- * Player path এখনো: পেজ → iframe#mlbdHdFrame src="/p/TOKEN" → পেজের ভিতরে JSON
- * (master / episodes[] / audio / subs)
+ * CONFIG: domain rotate hole shudhu nicher list/landing change koro.
  */
 class MovieLinkBDProvider : MainAPI() {
     override var name = "MovieLinkBD"
@@ -26,12 +26,11 @@ class MovieLinkBDProvider : MainAPI() {
     override var lang = "bn"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.AsianDrama)
 
-    // ───────────────────────── CONFIG ─────────────────────────
+    // ======================= CONFIG =======================
     private val primaryMirrors = listOf(
         "https://k4bdkb.movielinkbd.de",
         "https://movielinkbd.de"
     )
-    /** পুরনো / ব্যাকআপ – 403 হলে স্কিপ হবে */
     private val fallbackMirrors = listOf(
         "https://movielinkbd.tv",
         "https://movielinkbd.at",
@@ -40,12 +39,14 @@ class MovieLinkBDProvider : MainAPI() {
     )
     private val landingUrl = "https://movielinkbd.com"
     private val landingCtaSelector = "a.cta.cta-top, a.cta[href*='movielinkbd']"
-    // ─────────────────────────────────────────────────────────
+    /** discovery fail holeo ei host try korbe */
+    private val hardFallback = "https://k4bdkb.movielinkbd.de"
+    // ======================================================
 
-    private val mirrors: List<String> get() = (primaryMirrors + fallbackMirrors).distinct()
+    private val mirrors get() = (primaryMirrors + fallbackMirrors).distinct()
     private var workingUrl: String? = null
 
-    private val defaultUa =
+    private val ua =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     private fun resolveUrl(base: String, path: String): String? = runCatching {
@@ -54,62 +55,42 @@ class MovieLinkBDProvider : MainAPI() {
 
     private suspend fun getBase(): String {
         workingUrl?.let { cached ->
-            if (isAlive(cached)) return cached
+            if (quickOk(cached)) return cached
             workingUrl = null
         }
-
-        // 1) primary mirrors first
-        for (mirror in primaryMirrors) {
-            aliveUrl(mirror)?.let {
-                workingUrl = it
-                return it
-            }
+        for (m in primaryMirrors) {
+            probe(m)?.let { workingUrl = it; return it }
         }
-
-        // 2) landing page (most reliable when they rotate subdomain)
-        fetchNewUrlFromLanding()?.let {
-            workingUrl = it
-            return it
+        fetchFromLanding()?.let { workingUrl = it; return it }
+        for (m in fallbackMirrors) {
+            probe(m)?.let { workingUrl = it; return it }
         }
-
-        // 3) remaining fallbacks
-        for (mirror in fallbackMirrors) {
-            aliveUrl(mirror)?.let {
-                workingUrl = it
-                return it
-            }
-        }
-
-        throw IllegalStateException("Unable to find a working MovieLinkBD mirror")
+        workingUrl = hardFallback
+        return hardFallback
     }
 
-    private suspend fun isAlive(url: String): Boolean = runCatching {
-        app.get(url, timeout = 12).isSuccessful
+    private suspend fun quickOk(url: String): Boolean = runCatching {
+        app.get(url, timeout = 10, headers = mapOf("User-Agent" to ua)).isSuccessful
     }.getOrDefault(false)
 
-    private suspend fun aliveUrl(url: String): String? = runCatching {
-        val response = app.get(url, timeout = 12)
-        if (!response.isSuccessful) return@runCatching null
-        val loc = response.document.location().trimEnd('/')
+    private suspend fun probe(url: String): String? = runCatching {
+        val res = app.get(url, timeout = 12, headers = mapOf("User-Agent" to ua))
+        if (!res.isSuccessful) return@runCatching null
+        val loc = res.document.location().trimEnd('/')
         when {
             loc.startsWith("http") -> loc
             else -> url.trimEnd('/')
-        }.takeIf { isAlive(it) || it == url.trimEnd('/') }
+        }
     }.getOrNull()
 
-    private suspend fun fetchNewUrlFromLanding(): String? = runCatching {
-        val doc = app.get(landingUrl, timeout = 15).document
+    private suspend fun fetchFromLanding(): String? = runCatching {
+        val doc = app.get(landingUrl, timeout = 15, headers = mapOf("User-Agent" to ua)).document
         val href = doc.select(landingCtaSelector)
             .mapNotNull { it.attr("href")?.trim()?.takeIf { h -> h.startsWith("http") } }
-            .firstOrNull()
-            ?: return@runCatching null
-
+            .firstOrNull() ?: return@runCatching null
         val uri = URI(href)
-        if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) {
-            return@runCatching null
-        }
-        val clean = href.trimEnd('/')
-        clean.takeIf { isAlive(it) }
+        if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) return@runCatching null
+        href.trimEnd('/')
     }.getOrNull()
 
     override val mainPage = mainPageOf(
@@ -135,12 +116,9 @@ class MovieLinkBDProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val base = getBase()
         val path = request.data
-        val url = if (page <= 1) {
-            "$base$path"
-        } else {
-            "$base$path${if ('?' in path) "&" else "?"}page=$page"
-        }
-        val doc = app.get(url).document
+        val url = if (page <= 1) "$base$path"
+        else "$base$path${if ('?' in path) "&" else "?"}page=$page"
+        val doc = app.get(url, headers = mapOf("User-Agent" to ua)).document
         val items = parseCardList(doc)
         return newHomePageResponse(
             list = HomePageList(name = request.name, list = items, isHorizontalImages = false),
@@ -151,17 +129,20 @@ class MovieLinkBDProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         if (encoded.isBlank()) return emptyList()
-
         val bases = (listOfNotNull(workingUrl) + mirrors).distinct()
         val routes = listOf(
-            { base: String -> "$base/search?q=$encoded" },
-            { base: String -> "$base/search?query=$encoded" },
-            { base: String -> "$base/?s=$encoded" }
+            { b: String -> "$b/search?q=$encoded" },
+            { b: String -> "$b/search?query=$encoded" },
+            { b: String -> "$b/?s=$encoded" }
         )
         for (base in bases) {
             for (route in routes) {
                 try {
-                    val response = app.get(route(base), referer = "$base/")
+                    val response = app.get(
+                        route(base),
+                        referer = "$base/",
+                        headers = mapOf("User-Agent" to ua)
+                    )
                     if (!response.isSuccessful) continue
                     val fromJson = parseJsonCards(response.text, base)
                     if (fromJson.isNotEmpty()) {
@@ -220,7 +201,6 @@ class MovieLinkBDProvider : MainAPI() {
         val type = when {
             lower.contains("/series/") || lower.contains("/drama/") -> TvType.TvSeries
             lower.contains("/anime/") -> TvType.Anime
-            lower.contains("/download18plus/") || lower.contains("/adult") -> TvType.Movie
             else -> TvType.Movie
         }
         return if (type == TvType.TvSeries || type == TvType.Anime) {
@@ -230,28 +210,53 @@ class MovieLinkBDProvider : MainAPI() {
         }
     }
 
-    private data class EpPick(val master: String, val audio: JSONArray, val subs: JSONArray)
+    // --- Player config (window.__PD2) ---
 
-    /**
-     * Player iframe (/p/TOKEN) এর ভিতরের JSON config।
-     * একাধিক "episodes" থাকলে যেটাতে non-empty episodes আছে সেটা নেয়।
-     * ফলাফলে "_player" key এ player URL রাখে (relative resolve এর জন্য)।
-     */
     private suspend fun fetchPlayerConfig(pageUrl: String): JSONObject? {
         return try {
-            val doc = app.get(pageUrl).document
-            val iframeSrc = doc.selectFirst("iframe#mlbdHdFrame, iframe[src*=\"/p/\"]")
-                ?.attr("src")?.takeIf { it.isNotBlank() } ?: return null
-            val playerUrl = resolveUrl(pageUrl, iframeSrc) ?: return null
-            val body = app.get(playerUrl, referer = pageUrl).text
+            val pageRes = app.get(
+                pageUrl,
+                headers = mapOf("User-Agent" to ua),
+                timeout = 20
+            )
+            val doc = pageRes.document
+            val iframeSrc = doc.selectFirst("iframe#mlbdHdFrame")?.attr("src")
+                ?: doc.selectFirst("iframe[src*=\"/p/\"]")?.attr("src")
+                ?: return null
+            if (iframeSrc.isBlank()) return null
 
-            val best = pickConfigObject(body, "\"episodes\":")
-                ?: pickConfigObject(body, "\"master\":")
-            best?.put("_player", playerUrl)
-            best
+            val playerUrl = resolveUrl(pageUrl, iframeSrc) ?: return null
+            val body = app.get(
+                playerUrl,
+                referer = pageUrl,
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "Referer" to pageUrl,
+                    "Accept" to "text/html,application/xhtml+xml"
+                ),
+                timeout = 20
+            ).text
+
+            val obj = parsePd2(body) ?: return null
+            obj.put("_player", playerUrl)
+            obj.put("_page", pageUrl)
+            obj
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun parsePd2(body: String): JSONObject? {
+        val marker = "window.__PD2"
+        val mIdx = body.indexOf(marker)
+        if (mIdx >= 0) {
+            val brace = body.indexOf('{', mIdx)
+            if (brace >= 0) {
+                extractJsonObject(body, brace)?.let { return it }
+            }
+        }
+        pickConfigObject(body, "\"episodes\":")?.let { return it }
+        return pickConfigObject(body, "\"master\":")
     }
 
     private fun pickConfigObject(body: String, marker: String): JSONObject? {
@@ -263,6 +268,7 @@ class MovieLinkBDProvider : MainAPI() {
                 if (obj != null) {
                     if (!marker.contains("episodes")) return obj
                     if ((obj.optJSONArray("episodes")?.length() ?: 0) > 0) return obj
+                    if (obj.has("master")) return obj
                 }
             }
             idx = body.indexOf(marker, idx + marker.length)
@@ -293,53 +299,47 @@ class MovieLinkBDProvider : MainAPI() {
         }
     }
 
-    /** master / file / src / url; relative হলে player base দিয়ে resolve */
-    private fun pickMaster(o: JSONObject, base: String): String? {
-        val raw = listOf("master", "file", "src", "url")
-            .asSequence()
-            .map { o.optString(it) }
-            .firstOrNull { it.isNotBlank() } ?: return null
+    private fun absUrl(raw: String?, base: String): String? {
+        if (raw.isNullOrBlank()) return null
         return if (raw.startsWith("http")) raw else resolveUrl(base, raw)
     }
 
-    private fun findEpisode(config: JSONObject?, season: Int, number: Int): EpPick? {
-        val cfg = config ?: return null
-        val eps = cfg.optJSONArray("episodes") ?: return null
-        val base = cfg.optString("_player")
-        for (i in 0 until eps.length()) {
-            val ep = eps.optJSONObject(i) ?: continue
-            val epNum = ep.optInt("number", ep.optInt("episode", i + 1))
-            if (epNum != number) continue
-            // season ফাঁকা / 0 হলে নম্বর ম্যাচই যথেষ্ট
-            val epSeason = ep.optInt("season", 0)
-            if (season > 0 && epSeason > 0 && epSeason != season) continue
-            val master = pickMaster(ep, base) ?: continue
-            return EpPick(
-                master,
-                ep.optJSONArray("audio") ?: JSONArray(),
-                ep.optJSONArray("subs") ?: JSONArray()
-            )
-        }
-        return null
+    private fun pickMaster(o: JSONObject, base: String): String? {
+        return listOf("master", "file", "src", "url")
+            .asSequence()
+            .mapNotNull { key ->
+                val v = o.optString(key)
+                if (v.isNotBlank()) absUrl(v, base) else null
+            }
+            .firstOrNull()
     }
 
-    /** DOM .ep-card → data-season-number / data-episode-number */
+    private fun pickMp4(o: JSONObject, base: String): String? {
+        val v = o.optString("mp4")
+        return if (v.isNotBlank()) absUrl(v, base) else null
+    }
+
+    private fun pagePayload(pageUrl: String): String =
+        JSONObject().put("pg", pageUrl).toString()
+
+    private fun epPayload(pageUrl: String, season: Int, number: Int, index: Int = -1): String =
+        JSONObject().apply {
+            put("pg", pageUrl)
+            put("sn", season)
+            put("en", number)
+            if (index >= 0) put("ei", index)
+        }.toString()
+
     private fun parseEpisodeCards(doc: org.jsoup.nodes.Document, pageUrl: String): List<Episode> {
         val seen = HashSet<String>()
         val out = mutableListOf<Episode>()
         doc.select(".ep-card").forEach { card ->
             val num = card.attr("data-episode-number").toIntOrNull() ?: return@forEach
-            val seasonRaw = card.attr("data-season-number").trim()
-            val season = seasonRaw.toIntOrNull() ?: 0
+            val season = card.attr("data-season-number").trim().toIntOrNull() ?: 0
             if (!seen.add("$season:$num")) return@forEach
             val name = card.selectFirst(".mlbd-episode-title")?.text()?.trim()
                 ?.takeIf { it.isNotBlank() } ?: "Episode $num"
-            val payload = JSONObject().apply {
-                put("pg", pageUrl)
-                put("sn", season)
-                put("en", num)
-            }.toString()
-            out.add(newEpisode(payload) {
+            out.add(newEpisode(epPayload(pageUrl, season, num)) {
                 this.name = name
                 this.episode = num
                 this.season = season.takeIf { it > 0 }
@@ -348,36 +348,11 @@ class MovieLinkBDProvider : MainAPI() {
         return out
     }
 
-    private fun buildPayload(master: String, audio: JSONArray?, subs: JSONArray?): String {
-        return JSONObject().apply {
-            put("m", master)
-            put("a", audio ?: JSONArray())
-            put("s", subs ?: JSONArray())
-        }.toString()
-    }
-
-    private fun parsePayload(data: String): Triple<String, JSONArray, JSONArray> {
-        return try {
-            if (data.trimStart().startsWith("{")) {
-                val obj = JSONObject(data)
-                val master = obj.optString("m").ifBlank { obj.optString("master") }
-                Triple(
-                    master,
-                    obj.optJSONArray("a") ?: obj.optJSONArray("audio") ?: JSONArray(),
-                    obj.optJSONArray("s") ?: obj.optJSONArray("subs") ?: JSONArray()
-                )
-            } else {
-                Triple(data, JSONArray(), JSONArray())
-            }
-        } catch (_: Exception) {
-            Triple(data, JSONArray(), JSONArray())
-        }
-    }
-
     override suspend fun load(url: String): LoadResponse? {
         val base = getBase()
         val fullUrl = if (url.startsWith("http")) url else resolveUrl(base, url) ?: return null
-        val doc = app.get(fullUrl).document
+        val doc = app.get(fullUrl, headers = mapOf("User-Agent" to ua)).document
+
         val title = doc.selectFirst("h1")?.text()?.trim()
             ?: doc.selectFirst(".mlbd-hdwrap-ttl")?.text()?.trim()
             ?: return null
@@ -398,47 +373,33 @@ class MovieLinkBDProvider : MainAPI() {
 
         val isSeries = fullUrl.contains("/series/") || fullUrl.contains("/drama/") ||
             fullUrl.contains("/anime/") ||
-            title.contains("S0", true) || title.contains("Season", true) || title.contains("Ep ", true)
+            title.contains("Season", true) || title.contains("Ep ", true)
 
         val config = fetchPlayerConfig(fullUrl)
+        val playerBase = config?.optString("_player").orEmpty()
 
         if (isSeries) {
             val episodes = mutableListOf<Episode>()
             val epsArr = config?.optJSONArray("episodes")
-            val playerBase = config?.optString("_player").orEmpty()
             if (epsArr != null) {
                 for (i in 0 until epsArr.length()) {
                     val ep = epsArr.optJSONObject(i) ?: continue
-                    val master = pickMaster(ep, playerBase) ?: continue
-                    val epNum = ep.optInt("number", i + 1).takeIf { it > 0 }
-                    val label = ep.optString("label").trim()
-                        .ifBlank { "Episode ${epNum ?: (i + 1)}" }
-                    val season = ep.optInt("season").takeIf { it > 0 }
-                    val payload = buildPayload(
-                        master,
-                        ep.optJSONArray("audio"),
-                        ep.optJSONArray("subs")
-                    )
-                    episodes.add(newEpisode(payload) {
+                    if (pickMaster(ep, playerBase).isNullOrBlank()) continue
+                    val epNum = ep.optInt("number", i + 1).takeIf { it > 0 } ?: (i + 1)
+                    val label = ep.optString("label").trim().ifBlank { "Episode $epNum" }
+                    val season = ep.optInt("season").takeIf { it > 0 } ?: 0
+                    episodes.add(newEpisode(epPayload(fullUrl, season, epNum, i)) {
                         this.name = label
                         this.episode = epNum
-                        this.season = season
+                        this.season = season.takeIf { it > 0 }
                     })
                 }
             }
-
             if (episodes.isEmpty()) {
                 episodes.addAll(parseEpisodeCards(doc, fullUrl))
             }
-
             if (episodes.isEmpty()) {
-                val master = config?.optString("master")?.takeIf { it.startsWith("http") } ?: fullUrl
-                val payload = buildPayload(
-                    master,
-                    config?.optJSONArray("audio"),
-                    config?.optJSONArray("subs")
-                )
-                episodes.add(newEpisode(payload) {
+                episodes.add(newEpisode(pagePayload(fullUrl)) {
                     name = "Play"
                     episode = 1
                 })
@@ -452,44 +413,16 @@ class MovieLinkBDProvider : MainAPI() {
                 addActors(actors)
                 addTrailer(trailer)
             }
-        } else {
-            val master = config?.optString("master")?.takeIf { it.startsWith("http") } ?: fullUrl
-            val payload = buildPayload(
-                master,
-                config?.optJSONArray("audio"),
-                config?.optJSONArray("subs")
-            )
-            return newMovieLoadResponse(title, fullUrl, TvType.Movie, payload) {
-                this.posterUrl = poster
-                this.year = year
-                this.plot = plot
-                this.tags = tags
-                addActors(actors)
-                addTrailer(trailer)
-            }
         }
-    }
 
-    private fun streamUrls(text: String, base: String): List<String> {
-        val normalized = text.replace("\\/", "/").replace("\\u002F", "/", ignoreCase = true)
-            .replace("&amp;", "&")
-        val found = linkedSetOf<String>()
-        val keyed = Regex(
-            """(?is)[\"']?(?:master|file|src|source|url)[\"']?\s*[:=]\s*[\"']([^\"'<>\s]+)[\"']"""
-        )
-        keyed.findAll(normalized).forEach { match ->
-            val value = match.groupValues[1]
-            if (value.contains(".m3u8", true) ||
-                Regex("/m/[A-Za-z0-9_-]+", RegexOption.IGNORE_CASE).containsMatchIn(value)
-            ) {
-                resolveUrl(base, value)?.takeIf { it.startsWith("http") }?.let(found::add)
-            }
+        return newMovieLoadResponse(title, fullUrl, TvType.Movie, pagePayload(fullUrl)) {
+            this.posterUrl = poster
+            this.year = year
+            this.plot = plot
+            this.tags = tags
+            addActors(actors)
+            addTrailer(trailer)
         }
-        Regex(
-            """https?://[^\"'<>\s\\]+(?:\.m3u8(?:\?[^\"'<>\s\\]*)?|/m/[A-Za-z0-9_=-]+)""",
-            RegexOption.IGNORE_CASE
-        ).findAll(normalized).forEach { found.add(it.value) }
-        return found.toList()
     }
 
     override suspend fun loadLinks(
@@ -498,160 +431,141 @@ class MovieLinkBDProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // DOM episode payload: {"pg": page, "sn": season, "en": number}
         val ref = runCatching { JSONObject(data) }.getOrNull()
+
         if (ref != null && ref.has("pg")) {
-            val config = fetchPlayerConfig(ref.getString("pg"))
-            val pick = findEpisode(config, ref.optInt("sn"), ref.optInt("en"))
-            if (pick != null) {
-                emitMedia(pick.master, pick.audio, pick.subs, subtitleCallback, callback)
-                return true
-            }
-            val top = config?.optString("master")?.takeIf { it.startsWith("http") } ?: return false
-            emitMedia(
-                top,
-                config.optJSONArray("audio") ?: JSONArray(),
-                config.optJSONArray("subs") ?: JSONArray(),
-                subtitleCallback,
-                callback
-            )
-            return true
-        }
+            val pageUrl = ref.getString("pg")
+            val config = fetchPlayerConfig(pageUrl)
+                ?: return fallbackScrape(pageUrl, subtitleCallback, callback)
 
-        val (master, audios, subs) = parsePayload(data)
-
-        // ১) Payload এ সরাসরি HLS master
-        if (master.startsWith("http") &&
-            (master.contains("/m/") || master.contains(".m3u8", true))
-        ) {
-            emitMedia(master, audios, subs, subtitleCallback, callback)
-            return true
-        }
-
-        // ২) পেজ থেকে player config
-        val base = getBase()
-        val pageUrl = when {
-            master.startsWith("http") &&
-                !master.contains("/m/") &&
-                !master.contains(".m3u8", true) -> master
-            data.startsWith("http") -> data
-            else -> resolveUrl(base, data) ?: return false
-        }
-        val doc = app.get(pageUrl).document
-        val pageBase = doc.location().takeIf { it.startsWith("http") } ?: pageUrl
-
-        val config = fetchPlayerConfig(pageUrl)
-        if (config != null) {
-            val cfgMaster = config.optString("master").takeIf { it.startsWith("http") }
-            val cfgAudio = config.optJSONArray("audio") ?: JSONArray()
-            val cfgSubs = config.optJSONArray("subs") ?: JSONArray()
-            if (!cfgMaster.isNullOrBlank()) {
-                emitMedia(cfgMaster, cfgAudio, cfgSubs, subtitleCallback, callback)
-                return true
-            }
-            // series: episodes[0] fallback
+            val playerBase = config.optString("_player")
+            val sn = ref.optInt("sn", 0)
+            val en = ref.optInt("en", -1)
+            val ei = ref.optInt("ei", -1)
             val eps = config.optJSONArray("episodes")
-            if (eps != null && eps.length() > 0) {
-                val ep0 = eps.optJSONObject(0)
-                val m = ep0?.let { pickMaster(it, config.optString("_player")) }
-                if (!m.isNullOrBlank()) {
-                    emitMedia(
-                        m,
-                        ep0.optJSONArray("audio") ?: cfgAudio,
-                        ep0.optJSONArray("subs") ?: cfgSubs,
-                        subtitleCallback,
-                        callback
-                    )
+
+            if (ei >= 0 && eps != null && ei < eps.length()) {
+                val ep = eps.optJSONObject(ei)
+                if (ep != null && emitFromObject(ep, playerBase, config, subtitleCallback, callback)) {
                     return true
                 }
             }
-        }
 
-        // ৩) Fallback scraper
-        val candidates = linkedSetOf<String>()
-        doc.select("a[href*=/getWatch/], [href*=/getWatch/]").forEach { el ->
-            resolveUrl(pageBase, el.attr("href"))?.let(candidates::add)
-        }
-        doc.select("iframe, source, video, a[href], [data-src], [data-url]").forEach { el ->
-            val value = listOf("src", "data-src", "data-url", "href").asSequence()
-                .map { el.attr(it) }.firstOrNull { it.isNotBlank() } ?: return@forEach
-            if (el.tagName() == "iframe" ||
-                value.contains("/getWatch/", true) ||
-                value.contains("/p/", true)
-            ) {
-                resolveUrl(pageBase, value)?.let(candidates::add)
-            }
-        }
-        if (candidates.isEmpty()) return false
-
-        val visited = mutableSetOf<String>()
-        val queue = ArrayDeque(candidates)
-        var emitted = false
-        while (queue.isNotEmpty() && visited.size < 8) {
-            val playerUrl = queue.removeFirst()
-            if (!visited.add(playerUrl)) continue
-            try {
-                val response = app.get(playerUrl, referer = pageBase)
-                val body = response.text
-                val finalUrl = response.document.location().takeIf { it.startsWith("http") } ?: playerUrl
-                val mediaUrls = streamUrls(body, finalUrl)
-                val directUrls = if (finalUrl.contains(".m3u8", true)) mediaUrls + finalUrl else mediaUrls
-                for (media in directUrls.distinct()) {
-                    emitLink(media, finalUrl, "MovieLinkBD", callback)
-                    emitted = true
-                }
-                if (emitted) continue
-                response.document.select("iframe[src], video[src], source[src], a[href]").forEach { el ->
-                    val next = el.attr("src").ifBlank { el.attr("href") }
-                    if (next.isNotBlank() &&
-                        (next.contains("/p/") || next.contains("/getWatch/") ||
-                            next.contains("player", true) || next.contains(".m3u8", true))
-                    ) {
-                        resolveUrl(finalUrl, next)?.takeIf { it !in visited }?.let(queue::addLast)
+            if (en > 0 && eps != null) {
+                for (i in 0 until eps.length()) {
+                    val ep = eps.optJSONObject(i) ?: continue
+                    val num = ep.optInt("number", ep.optInt("episode", -1))
+                    if (num != en) continue
+                    val epSeason = ep.optInt("season", 0)
+                    if (sn > 0 && epSeason > 0 && epSeason != sn) continue
+                    if (emitFromObject(ep, playerBase, config, subtitleCallback, callback)) {
+                        return true
                     }
                 }
-                for (script in response.document.select("script")) {
-                    for (media in streamUrls(script.data() + script.html(), finalUrl)) {
-                        emitLink(media, finalUrl, "MovieLinkBD", callback)
-                        emitted = true
+            }
+
+            if (emitFromObject(config, playerBase, config, subtitleCallback, callback)) {
+                return true
+            }
+
+            if (eps != null) {
+                for (i in 0 until eps.length()) {
+                    val ep = eps.optJSONObject(i) ?: continue
+                    if (emitFromObject(ep, playerBase, config, subtitleCallback, callback)) {
+                        return true
                     }
                 }
-            } catch (_: Exception) {
+            }
+
+            return fallbackScrape(pageUrl, subtitleCallback, callback)
+        }
+
+        if (data.startsWith("http")) {
+            if (data.contains("/m/") || data.contains(".m3u8", true)) {
+                emitLink(data, data, "MovieLinkBD", ExtractorLinkType.M3U8, callback)
+                return true
+            }
+            if (data.contains("fsl-cdn") || data.contains(".mp4", true)) {
+                emitLink(data, data, "MovieLinkBD MP4", ExtractorLinkType.VIDEO, callback)
+                return true
+            }
+            return loadLinks(pagePayload(data), isCasting, subtitleCallback, callback)
+        }
+
+        if (ref != null) {
+            val master = ref.optString("m").ifBlank { ref.optString("master") }
+            if (master.startsWith("http")) {
+                val audios = ref.optJSONArray("a") ?: ref.optJSONArray("audio") ?: JSONArray()
+                val subs = ref.optJSONArray("s") ?: ref.optJSONArray("subs") ?: JSONArray()
+                emitSubs(subs, subtitleCallback)
+                emitLink(master, master, "MovieLinkBD", ExtractorLinkType.M3U8, callback)
+                for (i in 0 until audios.length()) {
+                    val a = audios.optJSONObject(i) ?: continue
+                    val label = a.optString("label").ifBlank {
+                        a.optString("language").ifBlank { "Audio ${i + 1}" }
+                    }
+                    emitLink(master, master, "MovieLinkBD • $label", ExtractorLinkType.M3U8, callback)
+                }
+                return true
             }
         }
-        return emitted
+
+        return false
     }
 
-    private suspend fun emitMedia(
-        master: String,
-        audios: JSONArray,
-        subs: JSONArray,
+    private suspend fun emitFromObject(
+        o: JSONObject,
+        playerBase: String,
+        top: JSONObject,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ) {
+    ): Boolean {
+        val base = playerBase.ifBlank { top.optString("_player") }
+        val master = pickMaster(o, base) ?: pickMaster(top, base)
+        val mp4 = pickMp4(o, base) ?: pickMp4(top, base)
+        val subs = o.optJSONArray("subs") ?: top.optJSONArray("subs") ?: JSONArray()
+        val audios = o.optJSONArray("audio") ?: top.optJSONArray("audio") ?: JSONArray()
+
+        if (master.isNullOrBlank() && mp4.isNullOrBlank()) return false
+
+        emitSubs(subs, subtitleCallback)
+
+        var ok = false
+        if (!master.isNullOrBlank()) {
+            val ref = base.ifBlank { master }
+            if (audios.length() == 0) {
+                emitLink(master, ref, "MovieLinkBD", ExtractorLinkType.M3U8, callback)
+            } else {
+                for (i in 0 until audios.length()) {
+                    val a = audios.optJSONObject(i) ?: continue
+                    val label = a.optString("label").ifBlank {
+                        a.optString("language").ifBlank { "Audio ${i + 1}" }
+                    }
+                    emitLink(master, ref, "MovieLinkBD • $label", ExtractorLinkType.M3U8, callback)
+                }
+                emitLink(master, ref, "MovieLinkBD", ExtractorLinkType.M3U8, callback)
+            }
+            ok = true
+        }
+        if (!mp4.isNullOrBlank()) {
+            emitLink(mp4, base.ifBlank { mp4 }, "MovieLinkBD MP4", ExtractorLinkType.VIDEO, callback)
+            ok = true
+        }
+        return ok
+    }
+
+    private fun emitSubs(subs: JSONArray, subtitleCallback: (SubtitleFile) -> Unit) {
         for (i in 0 until subs.length()) {
             val sub = subs.optJSONObject(i) ?: continue
-            val url = sub.optString("url")
-                .ifBlank { sub.optString("file") }
-                .ifBlank { sub.optString("src") }
-            if (!url.startsWith("http")) continue
+            val url = sub.optString("cast").takeIf { it.startsWith("http") && it.contains(".vtt", true) }
+                ?: sub.optString("url").takeIf { it.startsWith("http") && !it.endsWith(".jpg") }
+                ?: sub.optString("file").takeIf { it.startsWith("http") }
+                ?: sub.optString("src").takeIf { it.startsWith("http") }
+                ?: continue
             val lang = sub.optString("language").ifBlank {
                 sub.optString("label").ifBlank { sub.optString("lang") }
             }.ifBlank { "Unknown" }
             subtitleCallback.invoke(SubtitleFile(lang, url))
-        }
-
-        if (audios.length() == 0) {
-            emitLink(master, master, "MovieLinkBD", callback)
-        } else {
-            for (i in 0 until audios.length()) {
-                val a = audios.optJSONObject(i) ?: continue
-                val label = a.optString("label").ifBlank {
-                    a.optString("language").ifBlank { "Audio ${i + 1}" }
-                }
-                emitLink(master, master, "MovieLinkBD • $label", callback)
-            }
-            emitLink(master, master, "MovieLinkBD", callback)
         }
     }
 
@@ -659,25 +573,76 @@ class MovieLinkBDProvider : MainAPI() {
         url: String,
         referer: String,
         linkName: String,
+        type: ExtractorLinkType,
         callback: (ExtractorLink) -> Unit
     ) {
         val origin = runCatching {
             URI(referer).let { "${it.scheme}://${it.authority}" }
-        }.getOrNull() ?: referer
+        }.getOrNull() ?: hardFallback
 
-        // Worker ইচ্ছাকৃতভাবে Content-Type: image/jpeg দেয়; type=M3U8 দিয়ে ফোর্স করি
+        val ref = if (referer.startsWith("http")) referer else hardFallback
         callback.invoke(
             newExtractorLink(source = name, name = linkName, url = url) {
-                this.referer = referer
+                this.referer = ref
                 this.quality = Qualities.Unknown.value
-                this.type = ExtractorLinkType.M3U8
+                this.type = type
                 this.headers = mapOf(
-                    "Referer" to referer,
+                    "Referer" to ref,
                     "Origin" to origin,
-                    "User-Agent" to defaultUa
+                    "User-Agent" to ua
                 )
             }
         )
+    }
+
+    private suspend fun fallbackScrape(
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            val doc = app.get(pageUrl, headers = mapOf("User-Agent" to ua)).document
+            val pageBase = doc.location().takeIf { it.startsWith("http") } ?: pageUrl
+            val candidates = linkedSetOf<String>()
+            doc.select("iframe#mlbdHdFrame, iframe[src*=\"/p/\"]").forEach {
+                resolveUrl(pageBase, it.attr("src"))?.let(candidates::add)
+            }
+            if (candidates.isEmpty()) return false
+
+            var emitted = false
+            for (playerUrl in candidates) {
+                val body = app.get(
+                    playerUrl,
+                    referer = pageBase,
+                    headers = mapOf("User-Agent" to ua, "Referer" to pageBase)
+                ).text
+                val cfg = parsePd2(body)
+                if (cfg != null) {
+                    cfg.put("_player", playerUrl)
+                    if (emitFromObject(cfg, playerUrl, cfg, subtitleCallback, callback)) {
+                        emitted = true
+                        break
+                    }
+                }
+                Regex(
+                    """https?://[^\"'\s\\]+(?:/m/[A-Za-z0-9_=-]+|\.m3u8[^\"'\s\\]*)""",
+                    RegexOption.IGNORE_CASE
+                ).findAll(body.replace("\\/", "/")).forEach {
+                    emitLink(it.value, playerUrl, "MovieLinkBD", ExtractorLinkType.M3U8, callback)
+                    emitted = true
+                }
+                Regex(
+                    """https?://fsl-cdn[^\"'\s\\]+""",
+                    RegexOption.IGNORE_CASE
+                ).findAll(body.replace("\\/", "/")).forEach {
+                    emitLink(it.value, playerUrl, "MovieLinkBD MP4", ExtractorLinkType.VIDEO, callback)
+                    emitted = true
+                }
+            }
+            emitted
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun parseCardList(doc: org.jsoup.nodes.Document): List<SearchResponse> {
@@ -704,7 +669,6 @@ class MovieLinkBDProvider : MainAPI() {
                 ?: img?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
                 ?: a.text().trim().takeIf { it.isNotBlank() })
                 ?: continue
-
             if (title.length < 2) continue
 
             val fullUrl = fixUrl(href)
@@ -715,10 +679,10 @@ class MovieLinkBDProvider : MainAPI() {
                     src.isNotBlank() &&
                         !src.contains("placeholder", true) &&
                         !src.startsWith("data:image") &&
-                        (src.contains("/cdn/poster") || src.contains("poster_") || src.startsWith("http"))
+                        (src.contains("/cdn/poster") || src.contains("poster_") ||
+                            src.contains("image.tmdb") || src.startsWith("http"))
                 }
             }
-
             results.add(createSearchResponse(title, fullUrl, poster))
         }
         return results.distinctBy { it.url }
@@ -726,7 +690,7 @@ class MovieLinkBDProvider : MainAPI() {
 
     private fun fixUrl(url: String): String {
         if (url.startsWith("http://") || url.startsWith("https://")) return url
-        val base = workingUrl ?: return url
+        val base = workingUrl ?: hardFallback
         return resolveUrl(base, url) ?: url
     }
 }
