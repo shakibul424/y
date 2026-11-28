@@ -1,0 +1,110 @@
+name: Build
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Checkout builds
+        uses: actions/checkout@v4
+        with:
+          ref: builds
+          path: builds
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Android SDK is already available on GitHub runner
+      - name: Install Android SDK packages
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
+
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Clean old builds
+        run: |
+          mkdir -p builds
+          rm -f builds/*.cs3 builds/plugins.json
+
+      - name: Build Plugins
+        run: |
+          cd src
+          chmod +x gradlew
+
+          ./gradlew clean make makePluginsJson --stacktrace
+
+          find . -type f -path "*/build/*.cs3" \
+            -exec cp {} ../builds/ \;
+
+          cp build/plugins.json ../builds/plugins.json
+
+      - name: Check Build Output
+        run: |
+          ls -lah builds/
+
+          if ! ls builds/*.cs3 >/dev/null 2>&1; then
+            echo "No CS3 plugin generated!"
+            exit 1
+          fi
+
+
+      - name: Update Plugin URLs
+        run: |
+          sed -i \
+            -e 's|https://raw.githubusercontent.com/shakibul424/mlbd/builds/|https://raw.githubusercontent.com/shakibul424/temp/refs/heads/mlbd/|g' \
+            -e 's|https://github.com/shakibul424/mlbd|https://github.com/shakibul424/temp|g' \
+            builds/plugins.json
+
+      
+      - name: Push builds to temp repository
+        env:
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+        run: |
+          git clone --branch mlbd https://x-access-token:${TARGET_TOKEN}@github.com/shakibul424/temp.git target
+
+          cp builds/*.cs3 target/
+          cp builds/plugins.json target/
+
+          cd target
+
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+
+          git add *.cs3 plugins.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Build $GITHUB_SHA"
+            git push origin mlbd
+          fi
