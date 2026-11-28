@@ -9,75 +9,42 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
 
-/**
- * MovieLinkBD – Cloudstream provider
- *
- * === QUICK CONFIG (সাইট ডোমেইন বদলালে শুধু এখানে ছোঁও) ===
- * 1) PRIMARY_MIRRORS  → বর্তমানে কাজ করা হোস্টগুলো (প্রথমে যেটা সবচেয়ে স্টেবল)
- * 2) LANDING_URL      → movielinkbd.com টাইপের গেটওয়ে; সেখান থেকে নতুন লিংক নেয়
- * 3) LANDING_CTA_SEL  → CTA লিংকের CSS selector
- *
- * Player path এখনো: পেজ → iframe#mlbdHdFrame src="/p/TOKEN" → পেজের ভিতরে JSON
- * (master / episodes[] / audio / subs)
- */
 class MovieLinkBDProvider : MainAPI() {
     override var name = "MovieLinkBD"
     override val hasMainPage = true
     override var lang = "bn"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.AsianDrama)
 
-    // ───────────────────────── CONFIG ─────────────────────────
-    private val primaryMirrors = listOf(
-        "https://k4bdkb.movielinkbd.de",
-        "https://movielinkbd.de"
-    )
-    /** পুরনো / ব্যাকআপ – 403 হলে স্কিপ হবে */
-    private val fallbackMirrors = listOf(
+    private val mirrors = listOf<String>(
         "https://movielinkbd.tv",
-        "https://movielinkbd.at",
         "https://movielinkbd.one",
         "https://movielinkbd.shop"
     )
-    private val landingUrl = "https://movielinkbd.com"
-    private val landingCtaSelector = "a.cta.cta-top, a.cta[href*='movielinkbd']"
-    // ─────────────────────────────────────────────────────────
-
-    private val mirrors: List<String> get() = (primaryMirrors + fallbackMirrors).distinct()
     private var workingUrl: String? = null
-
-    private val defaultUa =
-        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     private fun resolveUrl(base: String, path: String): String? = runCatching {
         URI(base).resolve(path.replace("\\/", "/").replace("&amp;", "&")).toString()
     }.getOrNull()
 
     private suspend fun getBase(): String {
+        // 1. cached url
         workingUrl?.let { cached ->
             if (isAlive(cached)) return cached
             workingUrl = null
         }
 
-        // 1) primary mirrors first
-        for (mirror in primaryMirrors) {
-            aliveUrl(mirror)?.let {
-                workingUrl = it
-                return it
-            }
+        // 2. mirrors
+        for (mirror in mirrors) {
+            val found = aliveUrl(mirror) ?: continue
+            workingUrl = found
+            return found
         }
 
-        // 2) landing page (most reliable when they rotate subdomain)
-        fetchNewUrlFromLanding()?.let {
-            workingUrl = it
-            return it
-        }
-
-        // 3) remaining fallbacks
-        for (mirror in fallbackMirrors) {
-            aliveUrl(mirror)?.let {
-                workingUrl = it
-                return it
-            }
+        // 3. landing page theke notun url
+        val fresh = fetchNewUrlFromLanding()
+        if (fresh != null) {
+            workingUrl = fresh
+            return fresh
         }
 
         throw IllegalStateException("Unable to find a working MovieLinkBD mirror")
@@ -90,26 +57,20 @@ class MovieLinkBDProvider : MainAPI() {
     private suspend fun aliveUrl(url: String): String? = runCatching {
         val response = app.get(url, timeout = 12)
         if (!response.isSuccessful) return@runCatching null
-        val loc = response.document.location().trimEnd('/')
-        when {
-            loc.startsWith("http") -> loc
-            else -> url.trimEnd('/')
-        }.takeIf { isAlive(it) || it == url.trimEnd('/') }
+        response.document.location().trimEnd('/').takeIf { it.startsWith("http") }
+            ?: url.trimEnd('/')
     }.getOrNull()
 
     private suspend fun fetchNewUrlFromLanding(): String? = runCatching {
-        val doc = app.get(landingUrl, timeout = 15).document
-        val href = doc.select(landingCtaSelector)
-            .mapNotNull { it.attr("href")?.trim()?.takeIf { h -> h.startsWith("http") } }
-            .firstOrNull()
-            ?: return@runCatching null
+        val href = app.get("https://movielinkbd.com", timeout = 15).document
+            .selectFirst("a.cta.cta-top")?.attr("href")?.trim()
+        if (href.isNullOrBlank()) return@runCatching null
 
         val uri = URI(href)
         if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) {
             return@runCatching null
         }
-        val clean = href.trimEnd('/')
-        clean.takeIf { isAlive(it) }
+        href.trimEnd('/').takeIf { isAlive(it) }
     }.getOrNull()
 
     override val mainPage = mainPageOf(
@@ -135,11 +96,7 @@ class MovieLinkBDProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val base = getBase()
         val path = request.data
-        val url = if (page <= 1) {
-            "$base$path"
-        } else {
-            "$base$path${if ('?' in path) "&" else "?"}page=$page"
-        }
+        val url = if (page <= 1) "$base$path" else "$base$path${if ('?' in path) "&" else "?"}page=$page"
         val doc = app.get(url).document
         val items = parseCardList(doc)
         return newHomePageResponse(
@@ -156,7 +113,8 @@ class MovieLinkBDProvider : MainAPI() {
         val routes = listOf(
             { base: String -> "$base/search?q=$encoded" },
             { base: String -> "$base/search?query=$encoded" },
-            { base: String -> "$base/?s=$encoded" }
+            { base: String -> "$base/?s=$encoded" },
+            { base: String -> "$base/wp-json/mlmbd/v1/search?term=$encoded" }
         )
         for (base in bases) {
             for (route in routes) {
@@ -170,15 +128,11 @@ class MovieLinkBDProvider : MainAPI() {
                     }
                     val fromHtml = parseCardList(response.document)
                     if (fromHtml.isNotEmpty()) {
-                        workingUrl = response.document.location()
-                            .substringBefore("/search")
-                            .substringBefore("/?s=")
-                            .trimEnd('/')
-                            .ifBlank { base }
+                        workingUrl = response.document.location().substringBefore("/search")
+                            .substringBefore("/?s=").trimEnd('/').ifBlank { base }
                         return fromHtml
                     }
-                } catch (_: Exception) {
-                }
+                } catch (_: Exception) { }
             }
         }
         return emptyList()
@@ -190,10 +144,7 @@ class MovieLinkBDProvider : MainAPI() {
                 text.trimStart().startsWith("[") -> JSONArray(text)
                 text.trimStart().startsWith("{") -> {
                     val root = JSONObject(text)
-                    root.optJSONArray("results")
-                        ?: root.optJSONArray("data")
-                        ?: root.optJSONArray("items")
-                        ?: JSONArray()
+                    root.optJSONArray("results") ?: root.optJSONArray("data") ?: root.optJSONArray("items") ?: JSONArray()
                 }
                 else -> JSONArray()
             }
@@ -233,9 +184,9 @@ class MovieLinkBDProvider : MainAPI() {
     private data class EpPick(val master: String, val audio: JSONArray, val subs: JSONArray)
 
     /**
-     * Player iframe (/p/TOKEN) এর ভিতরের JSON config।
-     * একাধিক "episodes" থাকলে যেটাতে non-empty episodes আছে সেটা নেয়।
-     * ফলাফলে "_player" key এ player URL রাখে (relative resolve এর জন্য)।
+     * Player iframe (/p/TOKEN) এর ভিতরের JSON config বের করে।
+     * একাধিক "episodes" marker থাকলে যেটায় non-empty episodes আছে সেটা নেয়।
+     * ফলাফলে "_player" key এ player URL যোগ করা থাকে (relative master resolve করার জন্য)।
      */
     private suspend fun fetchPlayerConfig(pageUrl: String): JSONObject? {
         return try {
@@ -293,7 +244,7 @@ class MovieLinkBDProvider : MainAPI() {
         }
     }
 
-    /** master / file / src / url; relative হলে player base দিয়ে resolve */
+    /** master / file / src / url যেটা আছে সেটা নেয়; relative হলে player URL দিয়ে resolve করে */
     private fun pickMaster(o: JSONObject, base: String): String? {
         val raw = listOf("master", "file", "src", "url")
             .asSequence()
@@ -310,7 +261,6 @@ class MovieLinkBDProvider : MainAPI() {
             val ep = eps.optJSONObject(i) ?: continue
             val epNum = ep.optInt("number", ep.optInt("episode", i + 1))
             if (epNum != number) continue
-            // season ফাঁকা / 0 হলে নম্বর ম্যাচই যথেষ্ট
             val epSeason = ep.optInt("season", 0)
             if (season > 0 && epSeason > 0 && epSeason != season) continue
             val master = pickMaster(ep, base) ?: continue
@@ -323,14 +273,13 @@ class MovieLinkBDProvider : MainAPI() {
         return null
     }
 
-    /** DOM .ep-card → data-season-number / data-episode-number */
+    /** DOM থেকে episode list: .ep-card এর data-season-number / data-episode-number */
     private fun parseEpisodeCards(doc: org.jsoup.nodes.Document, pageUrl: String): List<Episode> {
         val seen = HashSet<String>()
         val out = mutableListOf<Episode>()
         doc.select(".ep-card").forEach { card ->
             val num = card.attr("data-episode-number").toIntOrNull() ?: return@forEach
-            val seasonRaw = card.attr("data-season-number").trim()
-            val season = seasonRaw.toIntOrNull() ?: 0
+            val season = card.attr("data-season-number").toIntOrNull() ?: 0
             if (!seen.add("$season:$num")) return@forEach
             val name = card.selectFirst(".mlbd-episode-title")?.text()?.trim()
                 ?.takeIf { it.isNotBlank() } ?: "Episode $num"
@@ -348,6 +297,7 @@ class MovieLinkBDProvider : MainAPI() {
         return out
     }
 
+    /** Episode / Movie data হিসেবে ছোট JSON payload রাখি যাতে loadLinks-এ audio/subs পাওয়া যায় */
     private fun buildPayload(master: String, audio: JSONArray?, subs: JSONArray?): String {
         return JSONObject().apply {
             put("m", master)
@@ -386,9 +336,7 @@ class MovieLinkBDProvider : MainAPI() {
         val plot = doc.selectFirst(".storyline, .plot, [class*=story], .mlbd-story")?.text()?.trim()
             ?: doc.select("p").firstOrNull { it.text().length > 80 }?.text()?.trim()
         val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
-            ?: doc.selectFirst(".released")?.text()?.let {
-                Regex("""(\d{4})""").find(it)?.groupValues?.get(1)?.toIntOrNull()
-            }
+            ?: doc.selectFirst(".released")?.text()?.let { Regex("""(\d{4})""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
         val tags = doc.select("a[href*=/genre/]").map { it.text().trim() }.filter { it.isNotBlank() }
         val actors = doc.select("a[href*=/cast/]").mapNotNull {
             it.text().trim().takeIf { n -> n.isNotBlank() }?.let { n -> Actor(n) }
@@ -400,6 +348,7 @@ class MovieLinkBDProvider : MainAPI() {
             fullUrl.contains("/anime/") ||
             title.contains("S0", true) || title.contains("Season", true) || title.contains("Ep ", true)
 
+        // Player config থেকে episodes / master বের করা
         val config = fetchPlayerConfig(fullUrl)
 
         if (isSeries) {
@@ -427,10 +376,12 @@ class MovieLinkBDProvider : MainAPI() {
                 }
             }
 
+            // config না পেলে DOM এর .ep-card থেকে list
             if (episodes.isEmpty()) {
                 episodes.addAll(parseEpisodeCards(doc, fullUrl))
             }
 
+            // শেষ চেষ্টা: পুরো পেজকেই একটা entry হিসেবে
             if (episodes.isEmpty()) {
                 val master = config?.optString("master")?.takeIf { it.startsWith("http") } ?: fullUrl
                 val payload = buildPayload(
@@ -453,6 +404,7 @@ class MovieLinkBDProvider : MainAPI() {
                 addTrailer(trailer)
             }
         } else {
+            // Movie
             val master = config?.optString("master")?.takeIf { it.startsWith("http") } ?: fullUrl
             val payload = buildPayload(
                 master,
@@ -474,21 +426,15 @@ class MovieLinkBDProvider : MainAPI() {
         val normalized = text.replace("\\/", "/").replace("\\u002F", "/", ignoreCase = true)
             .replace("&amp;", "&")
         val found = linkedSetOf<String>()
-        val keyed = Regex(
-            """(?is)[\"']?(?:master|file|src|source|url)[\"']?\s*[:=]\s*[\"']([^\"'<>\s]+)[\"']"""
-        )
+        val keyed = Regex("""(?is)[\"']?(?:master|file|src|source|url)[\"']?\s*[:=]\s*[\"']([^\"'<>\s]+)[\"']""")
         keyed.findAll(normalized).forEach { match ->
             val value = match.groupValues[1]
-            if (value.contains(".m3u8", true) ||
-                Regex("/m/[A-Za-z0-9_-]+", RegexOption.IGNORE_CASE).containsMatchIn(value)
-            ) {
+            if (value.contains(".m3u8", true) || Regex("/m/[A-Za-z0-9_-]+", RegexOption.IGNORE_CASE).containsMatchIn(value)) {
                 resolveUrl(base, value)?.takeIf { it.startsWith("http") }?.let(found::add)
             }
         }
-        Regex(
-            """https?://[^\"'<>\s\\]+(?:\.m3u8(?:\?[^\"'<>\s\\]*)?|/m/[A-Za-z0-9_=-]+)""",
-            RegexOption.IGNORE_CASE
-        ).findAll(normalized).forEach { found.add(it.value) }
+        Regex("""https?://[^\"'<>\s\\]+(?:\.m3u8(?:\?[^\"'<>\s\\]*)?|/m/[A-Za-z0-9_=-]+)""", RegexOption.IGNORE_CASE)
+            .findAll(normalized).forEach { found.add(it.value) }
         return found.toList()
     }
 
@@ -520,21 +466,21 @@ class MovieLinkBDProvider : MainAPI() {
 
         val (master, audios, subs) = parsePayload(data)
 
-        // ১) Payload এ সরাসরি HLS master
-        if (master.startsWith("http") &&
-            (master.contains("/m/") || master.contains(".m3u8", true))
-        ) {
+        // ১) Payload থেকে সরাসরি master থাকলে সেটাই emit করো (নতুন path)
+        if (master.startsWith("http") && (master.contains("/m/") || master.contains(".m3u8", true))) {
             emitMedia(master, audios, subs, subtitleCallback, callback)
             return true
         }
 
-        // ২) পেজ থেকে player config
+        // ২) পুরনো path: পেজ থেকে player খুঁজে বের করা
         val base = getBase()
         val pageUrl = when {
             master.startsWith("http") &&
                 !master.contains("/m/") &&
                 !master.contains(".m3u8", true) -> master
+
             data.startsWith("http") -> data
+
             else -> resolveUrl(base, data) ?: return false
         }
         val doc = app.get(pageUrl).document
@@ -549,25 +495,9 @@ class MovieLinkBDProvider : MainAPI() {
                 emitMedia(cfgMaster, cfgAudio, cfgSubs, subtitleCallback, callback)
                 return true
             }
-            // series: episodes[0] fallback
-            val eps = config.optJSONArray("episodes")
-            if (eps != null && eps.length() > 0) {
-                val ep0 = eps.optJSONObject(0)
-                val m = ep0?.let { pickMaster(it, config.optString("_player")) }
-                if (!m.isNullOrBlank()) {
-                    emitMedia(
-                        m,
-                        ep0.optJSONArray("audio") ?: cfgAudio,
-                        ep0.optJSONArray("subs") ?: cfgSubs,
-                        subtitleCallback,
-                        callback
-                    )
-                    return true
-                }
-            }
         }
 
-        // ৩) Fallback scraper
+        // ৩) Fallback scraper (পুরনো logic)
         val candidates = linkedSetOf<String>()
         doc.select("a[href*=/getWatch/], [href*=/getWatch/]").forEach { el ->
             resolveUrl(pageBase, el.attr("href"))?.let(candidates::add)
@@ -575,10 +505,7 @@ class MovieLinkBDProvider : MainAPI() {
         doc.select("iframe, source, video, a[href], [data-src], [data-url]").forEach { el ->
             val value = listOf("src", "data-src", "data-url", "href").asSequence()
                 .map { el.attr(it) }.firstOrNull { it.isNotBlank() } ?: return@forEach
-            if (el.tagName() == "iframe" ||
-                value.contains("/getWatch/", true) ||
-                value.contains("/p/", true)
-            ) {
+            if (el.tagName() == "iframe" || value.contains("/getWatch/", true) || value.contains("/p/", true)) {
                 resolveUrl(pageBase, value)?.let(candidates::add)
             }
         }
@@ -603,8 +530,7 @@ class MovieLinkBDProvider : MainAPI() {
                 if (emitted) continue
                 response.document.select("iframe[src], video[src], source[src], a[href]").forEach { el ->
                     val next = el.attr("src").ifBlank { el.attr("href") }
-                    if (next.isNotBlank() &&
-                        (next.contains("/p/") || next.contains("/getWatch/") ||
+                    if (next.isNotBlank() && (next.contains("/p/") || next.contains("/getWatch/") ||
                             next.contains("player", true) || next.contains(".m3u8", true))
                     ) {
                         resolveUrl(finalUrl, next)?.takeIf { it !in visited }?.let(queue::addLast)
@@ -616,8 +542,7 @@ class MovieLinkBDProvider : MainAPI() {
                         emitted = true
                     }
                 }
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) { }
         }
         return emitted
     }
@@ -629,11 +554,10 @@ class MovieLinkBDProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        // Subtitles
         for (i in 0 until subs.length()) {
             val sub = subs.optJSONObject(i) ?: continue
-            val url = sub.optString("url")
-                .ifBlank { sub.optString("file") }
-                .ifBlank { sub.optString("src") }
+            val url = sub.optString("url").ifBlank { sub.optString("file") }.ifBlank { sub.optString("src") }
             if (!url.startsWith("http")) continue
             val lang = sub.optString("language").ifBlank {
                 sub.optString("label").ifBlank { sub.optString("lang") }
@@ -641,6 +565,9 @@ class MovieLinkBDProvider : MainAPI() {
             subtitleCallback.invoke(SubtitleFile(lang, url))
         }
 
+        // Video + multi-audio naming
+        // HLS master-এ সাধারণত একটাই audio থাকে। আলাদা audio URL গুলো সাইটের নিজস্ব player-এর জন্য।
+        // তাই master একবার emit করি, আর audio থাকলে নামে language বসিয়ে extra source দিই যাতে UI-তে দেখা যায়।
         if (audios.length() == 0) {
             emitLink(master, master, "MovieLinkBD", callback)
         } else {
@@ -651,6 +578,7 @@ class MovieLinkBDProvider : MainAPI() {
                 }
                 emitLink(master, master, "MovieLinkBD • $label", callback)
             }
+            // default হিসেবে একটা generic-ও রাখি
             emitLink(master, master, "MovieLinkBD", callback)
         }
     }
@@ -661,33 +589,29 @@ class MovieLinkBDProvider : MainAPI() {
         linkName: String,
         callback: (ExtractorLink) -> Unit
     ) {
-        val origin = runCatching {
-            URI(referer).let { "${it.scheme}://${it.authority}" }
-        }.getOrNull() ?: referer
-
-        // Worker ইচ্ছাকৃতভাবে Content-Type: image/jpeg দেয়; type=M3U8 দিয়ে ফোর্স করি
-        callback.invoke(
-            newExtractorLink(source = name, name = linkName, url = url) {
-                this.referer = referer
-                this.quality = Qualities.Unknown.value
-                this.type = ExtractorLinkType.M3U8
-                this.headers = mapOf(
-                    "Referer" to referer,
-                    "Origin" to origin,
-                    "User-Agent" to defaultUa
-                )
-            }
-        )
+        val origin = runCatching { URI(referer).let { "${it.scheme}://${it.authority}" } }.getOrNull() ?: referer
+        callback.invoke(newExtractorLink(source = name, name = linkName, url = url) {
+            this.referer = referer
+            this.quality = Qualities.Unknown.value
+            this.type = ExtractorLinkType.M3U8
+            this.headers = mapOf(
+                "Referer" to referer,
+                "Origin" to origin,
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            )
+        })
     }
 
     private fun parseCardList(doc: org.jsoup.nodes.Document): List<SearchResponse> {
         val results = mutableListOf<SearchResponse>()
+    
+        // Adult page uses /download18plus/ + normal pages use /movie/ /series/ etc.
         val cards = doc.select(
             "a[href*=/movie/], a[href*=/series/], a[href*=/drama/], a[href*=/anime/], " +
-                "a[href*=/download18plus/], a[href*=/download/], " +
-                "a.movie-card, a.title, .movie-card a, .image-container a"
+            "a[href*=/download18plus/], a[href*=/download/], " +
+            "a.movie-card, a.title, .movie-card a, .image-container a"
         ).distinctBy { it.attr("href") }
-
+    
         for (a in cards) {
             val href = a.attr("href")
             if (href.isBlank() || href == "#" ||
@@ -695,30 +619,34 @@ class MovieLinkBDProvider : MainAPI() {
                 href.contains("/type/") || href.contains("/page/") ||
                 href.contains("/category/") || href.contains("/collection/")
             ) continue
-
+    
+            // Prefer image alt/title, then link text
             val img = a.selectFirst("img")
                 ?: a.parent()?.selectFirst("img")
                 ?: a.closest(".movie-card, .image-container")?.selectFirst("img")
-
+    
             val title = (img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
                 ?: img?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
                 ?: a.text().trim().takeIf { it.isNotBlank() })
                 ?: continue
-
+    
             if (title.length < 2) continue
-
+    
             val fullUrl = fixUrl(href)
+    
             val poster = img?.let {
                 it.attr("data-src").ifBlank {
-                    it.attr("data-lazy-src").ifBlank { it.attr("src") }
+                    it.attr("data-lazy-src").ifBlank {
+                        it.attr("src")
+                    }
                 }.takeIf { src ->
                     src.isNotBlank() &&
-                        !src.contains("placeholder", true) &&
-                        !src.startsWith("data:image") &&
-                        (src.contains("/cdn/poster") || src.contains("poster_") || src.startsWith("http"))
+                    !src.contains("placeholder", true) &&
+                    !src.startsWith("data:image") &&
+                    (src.contains("/cdn/poster") || src.contains("poster_") || src.startsWith("http"))
                 }
             }
-
+    
             results.add(createSearchResponse(title, fullUrl, poster))
         }
         return results.distinctBy { it.url }
