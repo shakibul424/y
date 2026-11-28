@@ -47,7 +47,6 @@ class MovieLinkBDProvider : MainAPI() {
     
     // ======================================================
 
-    private val mirrors get() = (primaryMirrors + fallbackMirrors).distinct()
     private var workingUrl: String? = null
 
     private val ua =
@@ -57,12 +56,12 @@ class MovieLinkBDProvider : MainAPI() {
         URI(base).resolve(path.replace("\\/", "/").replace("&amp;", "&")).toString()
     }.getOrNull()
 
+            
         
     private suspend fun getBase(): String {
     
         when (MovieLinkBDSettings.mode) {
     
-            // MODE 1: CACHE FIRST
             1 -> {
                 val cached = workingUrl
                     ?: MovieLinkBDSettings.cachedBase
@@ -78,42 +77,44 @@ class MovieLinkBDProvider : MainAPI() {
                 }
     
                 for (mirror in mirrors) {
-                    probe(mirror)?.let {
-                        workingUrl = it
-                        MovieLinkBDSettings.saveBase(it)
-                        return it
+                    val found = probe(mirror)
+                    if (found != null) {
+                        workingUrl = found
+                        MovieLinkBDSettings.saveBase(found)
+                        return found
                     }
                 }
     
-                fetchFromLanding()?.let {
-                    workingUrl = it
-                    MovieLinkBDSettings.saveBase(it)
-                    return it
+                val landing = fetchFromLanding()
+                if (landing != null) {
+                    workingUrl = landing
+                    MovieLinkBDSettings.saveBase(landing)
+                    return landing
                 }
     
                 workingUrl = landingUrl
                 return landingUrl
             }
     
-            // MODE 2: MIRROR FIRST
             2 -> {
                 for (mirror in mirrors) {
-                    probe(mirror)?.let {
-                        workingUrl = it
-                        return it
+                    val found = probe(mirror)
+                    if (found != null) {
+                        workingUrl = found
+                        return found
                     }
                 }
     
-                fetchFromLanding()?.let {
-                    workingUrl = it
-                    return it
+                val landing = fetchFromLanding()
+                if (landing != null) {
+                    workingUrl = landing
+                    return landing
                 }
     
                 workingUrl = landingUrl
                 return landingUrl
             }
     
-            // MODE 3: LANDING FIRST
             3 -> {
                 val landing = fetchFromLanding() ?: landingUrl
                 workingUrl = landing
@@ -123,6 +124,7 @@ class MovieLinkBDProvider : MainAPI() {
     
         return landingUrl
     }
+
 
 
     private suspend fun quickOk(url: String): Boolean = runCatching {
