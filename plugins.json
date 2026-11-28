@@ -1,0 +1,25 @@
+[
+    {
+        "iconUrl": "https://pub-69b6234af505413bbeac2bbc8039195c.r2.dev/img/kmovielinkbd.png",
+        "fileHash": "sha256-ed3232bfb6a472e587f8e1e835727c80b7e9f981f81c0cfda279189d4513e58e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/shakibul424/y",
+        "fileSize": 41360,
+        "status": 1,
+        "language": "bn",
+        "authors": [
+            "ShaKiBul"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "AsianDrama",
+            "Anime"
+        ],
+        "version": 2,
+        "internalName": "MovieLinkBDProvider",
+        "description": "MovieLinkBD \u2013 Bangla / Hindi / English Movies, Series & Drama with HLS streaming",
+        "url": "https://raw.githubusercontent.com/shakibul424/y/builds/MovieLinkBDProvider.cs3",
+        "name": "MovieLinkBDProvider"
+    }
+]
