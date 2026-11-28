@@ -1,0 +1,9 @@
+{
+    "name": "movie box",
+    "iconUrl": "https://pub-69b6234af505413bbeac2bbc8039195c.r2.dev/img/kmovielinkbd.png",
+    "description": "movie",
+    "manifestVersion": 1,
+    "pluginLists": [
+      "https://raw.githubusercontent.com/shakibul424/y/refs/heads/builds/plugins.json"
+    ]
+}
