@@ -79,32 +79,16 @@ jobs:
             exit 1
           fi
 
-
-      - name: Update Plugin URLs
+      - name: Push builds
         run: |
-          sed -i \
-            -e 's|https://raw.githubusercontent.com/shakibul424/mlbd/builds/|https://raw.githubusercontent.com/shakibul424/temp/refs/heads/mlbd/|g' \
-            -e 's|https://github.com/shakibul424/mlbd|https://github.com/shakibul424/temp|g' \
-            builds/plugins.json
-
-      
-      - name: Push builds to temp repository
-        env:
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
-        run: |
-          git clone --branch mlbd https://x-access-token:${TARGET_TOKEN}@github.com/shakibul424/temp.git target
-
-          cp builds/*.cs3 target/
-          cp builds/plugins.json target/
-
-          cd target
+          cd builds
 
           git config user.email "actions@github.com"
           git config user.name "GitHub Actions"
 
-          git add *.cs3 plugins.json
+          git add .
 
           if ! git diff --cached --quiet; then
             git commit -m "Build $GITHUB_SHA"
-            git push origin mlbd
+            git push origin HEAD:builds
           fi
