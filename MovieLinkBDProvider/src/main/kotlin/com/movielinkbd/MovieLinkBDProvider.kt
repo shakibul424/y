@@ -74,20 +74,20 @@ class MovieLinkBDProvider : MainAPI() {
                     }
     
                     workingUrl = null
-                    MovieLinkBDSettings.clearBase(appContext)
+                    MovieLinkBDSettings.clearBase()
                 }
     
                 for (mirror in mirrors) {
                     probe(mirror)?.let {
                         workingUrl = it
-                        MovieLinkBDSettings.saveBase(appContext, it)
+                        MovieLinkBDSettings.saveBase(it)
                         return it
                     }
                 }
     
                 fetchFromLanding()?.let {
                     workingUrl = it
-                    MovieLinkBDSettings.saveBase(appContext, it)
+                    MovieLinkBDSettings.saveBase(it)
                     return it
                 }
     
