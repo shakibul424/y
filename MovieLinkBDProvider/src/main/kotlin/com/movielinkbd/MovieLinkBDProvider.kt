@@ -27,20 +27,24 @@ class MovieLinkBDProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.AsianDrama)
 
     // ======================= CONFIG =======================
-    private val primaryMirrors = listOf(
+    
+    private val mirrors = listOf(
         "https://k4bdkb.movielinkbd.de",
-        "https://movielinkbd.de"
-    )
-    private val fallbackMirrors = listOf(
+        "https://movielinkbd.de",
         "https://movielinkbd.tv",
         "https://movielinkbd.at",
         "https://movielinkbd.one",
         "https://movielinkbd.shop"
     )
+    
     private val landingUrl = "https://movielinkbd.com"
-    private val landingCtaSelector = "a.cta.cta-top, a.cta[href*='movielinkbd']"
-    /** discovery fail holeo ei host try korbe */
-    private val hardFallback = "https://k4bdkb.movielinkbd.de"
+    
+    private val landingCtaSelector =
+        "a.cta.cta-top, a.cta[href*='movielinkbd']"
+    
+    private val hardFallback =
+        "https://k4bdkb.movielinkbd.de"
+    
     // ======================================================
 
     private val mirrors get() = (primaryMirrors + fallbackMirrors).distinct()
@@ -53,21 +57,73 @@ class MovieLinkBDProvider : MainAPI() {
         URI(base).resolve(path.replace("\\/", "/").replace("&amp;", "&")).toString()
     }.getOrNull()
 
+        
     private suspend fun getBase(): String {
-        workingUrl?.let { cached ->
-            if (quickOk(cached)) return cached
-            workingUrl = null
+    
+        when (MovieLinkBDSettings.mode) {
+    
+            // MODE 1: CACHE FIRST
+            1 -> {
+                val cached = workingUrl
+                    ?: MovieLinkBDSettings.cachedBase
+    
+                if (!cached.isNullOrBlank()) {
+                    if (quickOk(cached)) {
+                        workingUrl = cached
+                        return cached
+                    }
+    
+                    workingUrl = null
+                    MovieLinkBDSettings.clearBase(appContext)
+                }
+    
+                for (mirror in mirrors) {
+                    probe(mirror)?.let {
+                        workingUrl = it
+                        MovieLinkBDSettings.saveBase(appContext, it)
+                        return it
+                    }
+                }
+    
+                fetchFromLanding()?.let {
+                    workingUrl = it
+                    MovieLinkBDSettings.saveBase(appContext, it)
+                    return it
+                }
+    
+                workingUrl = landingUrl
+                return landingUrl
+            }
+    
+            // MODE 2: MIRROR FIRST
+            2 -> {
+                for (mirror in mirrors) {
+                    probe(mirror)?.let {
+                        workingUrl = it
+                        return it
+                    }
+                }
+    
+                fetchFromLanding()?.let {
+                    workingUrl = it
+                    return it
+                }
+    
+                workingUrl = landingUrl
+                return landingUrl
+            }
+    
+            // MODE 3: LANDING FIRST
+            3 -> {
+                val landing = fetchFromLanding() ?: landingUrl
+                workingUrl = landing
+                return landing
+            }
         }
-        for (m in primaryMirrors) {
-            probe(m)?.let { workingUrl = it; return it }
-        }
-        fetchFromLanding()?.let { workingUrl = it; return it }
-        for (m in fallbackMirrors) {
-            probe(m)?.let { workingUrl = it; return it }
-        }
-        workingUrl = hardFallback
-        return hardFallback
+    
+        return landingUrl
     }
+
 
     private suspend fun quickOk(url: String): Boolean = runCatching {
         app.get(url, timeout = 10, headers = mapOf("User-Agent" to ua)).isSuccessful
